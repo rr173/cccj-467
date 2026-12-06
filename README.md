@@ -4,6 +4,10 @@
 疵点/短裁/退卷之后，保证旧裁单只沿用仍然成立的落点、未裁部分可重新排布、已裁片
 与纹样永久固定。
 
+在此之上，`/api/rework/*` 提供**已缝戏服的换片返工**：登记部位/实物/接缝锚点与
+施工通路，求解拆缝最少的返工单，逐步回报施工、中途补报问题后换备选片换单，
+全程保留实绩并可重启续办（详见第 5 节）。
+
 * 纯 Python 3.11 标准库（`http.server` + `sqlite3`），无第三方依赖。
 * 所有写操作在 `BEGIN IMMEDIATE` 事务中串行化；`occupancy` 表以
   `PRIMARY KEY (roll_id, x, y)`（`WITHOUT ROWID`）作为“同一格不能用两次”的
@@ -25,18 +29,29 @@ python3 examples/walkthrough.py
 # 3) 并发安全检查（6 单抢同一格 + 12 轮疵点/认领竞态，真实 HTTP 线程）
 python3 examples/concurrency_check.py
 
-# 4) 规则单元测试（9 个用例，进程内 service 层 + 临时 SQLite）
+# 4) 规则单元测试（9 个裁单用例，进程内 service 层 + 临时 SQLite）
 python3 tests/test_backend.py
+
+# 5) 换片返工端到端例子（已缝戏服登记 → 最少拆缝返工单 → 逐步回报 →
+#    施工中补报问题 → 换备选片换单 → 并发/幂等/重启续办，75 项断言）
+python3 examples/rework_walkthrough.py
+#    或一键：bash run_rework_demo.sh
+
+# 6) 换片返工规则单元测试（22 个用例：通路环/最少拆缝/联立选片/换单/
+#    并发回报/重启持久化/布卷格不释放等）；或一次跑全部 31 个测试
+python3 tests/test_rework.py
+python3 -m unittest discover -s tests
 ```
 
-一键跑演示：
+一键跑原有裁料演示：
 
 ```bash
 bash run_demo.sh
 ```
 
 > 例子与并发脚本都会自己 `spawn` 一个使用全新临时数据库的服务器，跑完即停，
-> 可重复执行、互不污染。设置 `COSTUME_WALK_KEEPDB=1` 可保留演示数据库与日志。
+> 可重复执行、互不污染。设置 `COSTUME_WALK_KEEPDB=1`（返工例子用
+> `COSTUME_RW_KEEPDB=1`）可保留演示数据库与日志。
 
 健康检查：
 
@@ -62,9 +77,11 @@ curl -s http://127.0.0.1:8791/api/health | python3 -m json.tool
 | 8 | 登记补布卷 R3-C（`12×14`，相位 `(2,2)`）后再次 plan | FL 落到 R3-C `(6,0)`，三个锚点签名与已裁 FR 完全一致（跨 R2/R3 两种相位卷） |
 | 9 | 按片确认 FL → 裁单 `completed`；最终查单审计 3 个锚点全 `matched=true` | 实际裁片来自 `['R2-B','R3-C']`，R1 疵点区未被复用；事件流含 `defect_reported/plan_failed/order_planned/...` |
 
-最近一次运行结果：**walkthrough 50/50 断言通过；concurrency 全部通过
+最近一次运行结果：**walkthrough 50/50 断言通过；rework_walkthrough 75/75 断言通过
+（含 4 线程并发同一装片步恰好 1 次执行 + 3 次幂等重放、服务器重启后续办）；
+concurrency 全部通过
 （6 抢 1 恰好 1 成功；12 轮竞态中 9 轮“先认领后疵点→自动作废”、3 轮“先疵点后认领→409”，
-两种合法串行顺序都出现，零不变量违规）；unittest 9/9 通过。**
+两种合法串行顺序都出现，零不变量违规）；unittest 31/31 通过（裁料 9 + 换片返工 22）。**
 
 ---
 
@@ -247,28 +264,234 @@ confirmed 片被明确判定 unusable (judge):
 
 ---
 
-## 5. 目录结构
+## 5. 换片返工：已缝戏服的拆缝 / 取片 / 装片 / 复缝工单
+
+戏服已经缝成后发现部件必须换掉时，本模块在同一 HTTP 后端上增加一条完整返工链：
+先把**实际已缝好的戏服**（部位模板、在装的**实物编号**、已缝合接缝与配对锚点、
+内缝的多条施工通路）登记入账；缝纫师指定必须换的部位与备选已裁片；后端算出
+**从当前状态起拆缝动作最少**、且全部锚点纹样联立匹配的返工单；缝纫师按步回报
+实际施工，中途可补报问题并**换单**改用另一块已裁片，实绩与已拆接缝全部保留。
+
+* 纯标准库、同一 SQLite 库；新表全部 `rw_` 前缀，`init_db` 用
+  `CREATE TABLE IF NOT EXISTS` 自动为旧库补表，重启即可续办。
+* 实物一律按**裁剪时生成的实物编号**（`rw_cut_pieces.code`）识别，不读裁片项的
+  `current_placement` 落点猜测；也可从已确认裁片落点快照导入
+  （`POST /api/rework/cut-pieces/import-placement`）。
+* 返工流程**从不写 `occupancy`**：取片、返工失败、换单都不释放已裁耗用的布卷格。
+* 全部写操作在 `BEGIN IMMEDIATE` 事务内串行；`rw_parts.installed_code` 上的
+  部分唯一索引是“同一实物不能装两个部位”的最终兜底。
+
+### 5.1 领域模型与硬规则
+
+```
+rw_costumes  一件已缝好戏服（code 唯一）
+├── rw_parts   部位 code -> 裁片模板 pieces.code + 当前实装实物 installed_code
+├── rw_seams   接缝 code 连接 part_a/part_b；state=sewn|open；removable=0 本次不可拆
+│   └── rw_anchor_pairs  (seam_id, seq)：两侧按穿着顺序配对的模板锚点
+│                          a_anchor_seam/a_anchor_seq ↔ b_anchor_seam/b_anchor_seq
+└── rw_pathways → rw_pathway_requires
+              内缝的可替代施工通路；每条通路是“必须全部打开”的外缝列表（与是 AND）
+rw_cut_pieces 实物裁片台账：code(实物编号) + piece_code + status
+              cut | defect_pending(疵点待裁剪端判定) | scrapped(已判废)
+              + anchor_sigs {"SEAM#seq":[rx,ry,px,py]} 实裁纹样签名（裁剪时固定）
+rw_rounds → rw_round_targets  返工轮次 + 指定换件部位 + 开工原件编号（本轮原件禁复用）
+rw_orders    返工单（effective | superseded | completed），轮次内可多张（换单）
+└── rw_actions  有序动作：unpick_seam | remove_piece | install_piece | resew_seam
+                status=pending|done，report_id 幂等号，result_json 原结果
+```
+
+落地的硬规则：
+
+1. **登记即核对**：部位的 `piece_code` 必须是已登记裁片模板；`instance_code` 必须在
+   实物台账且模板一致、状态 `cut`、未装在任何部位；每条锚点对在两侧实物上都要有
+   实裁签名且四元组相等，否则 `422 registered_pattern_mismatch`，戏服不予登记。
+2. **通路**：通路引用的缝必须存在；要求打开的缝不能是本次 `removable=0`；
+   依赖边 `缝 -> 前提缝` 的并集不能成环（DFS 检环，`400 pathway_cycle`）。
+3. **拆缝可达性**：无通路要求的缝可直接拆；有通路的缝，拆（以及复）时必须存在
+   一条通路，其全部前提缝当前 `open`（任一通路满足即可）。本次标不可拆的缝
+   任何时候都不能打开。
+4. **换件前后的缝状态**：取下或装上某部位前，所有涉及该部位的缝必须 `open`；
+   复缝时两端部位都必须已有实物，且该缝全部锚点对的实裁签名相等。
+5. **候选资格**：未在实物台账（尚未实裁/编号无效）、`scrapped`（已判废）、
+   `defect_pending`（有待判定疵点）、当前仍装在本戏服或其它戏服部位的实物，
+   都不能作为新装片；本轮开工原件（含已取下的）不能再选为本轮替换。
+6. **联立选片**：每个指定部位从其候选清单选一块；所有接缝锚点对（替换片↔保留片、
+   替换片↔替换片）必须同相；同一实物不能被两个部位选中（CSP + 全局安装唯一索引）。
+7. **最少拆缝**：从**工单创建/换单时的实际状态**出发，枚举所有通路选择组合，
+   求“需要新拆的当前 `sewn` 缝数”最小值（已 `open` 的缝不计拆缝动作）；
+   同数方案按 `(拆缝集合, 通路选择)` 确定性并列任选。动作排序保证前提外缝先拆、
+   里缝先复、外通路缝最后复。
+8. **原子发布**：求解在写库前完成；任何阻碍都返回 `422 no_rework_plan` +
+   结构化 `blockers`，不创建轮次/工单/动作（不发布半张返工单）。
+
+### 5.2 登记一件已缝好戏服（请求体）
+
+```json
+POST /api/rework/costumes
+{
+  "code": "CW-FENGPAO", "name": "《凤袍》已缝成戏服",
+  "parts": [
+    {"code": "OUTER",  "name": "外层衣身", "piece_code": "RW-OUTER",  "instance_code": "RW-OUT-1"},
+    {"code": "LINING", "name": "里衬",     "piece_code": "RW-LINING", "instance_code": "RW-LIN-ORIG"},
+    {"code": "CUFF",   "name": "左袖口",   "piece_code": "RW-CUFF",   "instance_code": "RW-CUFF-1"},
+    {"code": "HEM",    "name": "下摆贴边", "piece_code": "RW-HEM",    "instance_code": "RW-HEM-1"}
+  ],
+  "seams": [
+    {"code": "CUFF-L", "name": "左袖口缝(外缝)", "a": "CUFF", "b": "OUTER",
+     "anchors": [{"seq": 1, "a": {"seam": "CUFF-L", "seq": 1}, "b": {"seam": "CUFF-L", "seq": 1}},
+                 {"seq": 2, "a": {"seam": "CUFF-L", "seq": 2}, "b": {"seam": "CUFF-L", "seq": 2}}]},
+    {"code": "HEM", "name": "下摆缝(外缝)", "a": "HEM", "b": "OUTER",
+     "anchors": [{"seq": 1, "a": {"seam": "HEM", "seq": 1}, "b": {"seam": "HEM", "seq": 1}},
+                 {"seq": 2, "a": {"seam": "HEM", "seq": 2}, "b": {"seam": "HEM", "seq": 2}}]},
+    {"code": "LIN-SIDE", "name": "里侧缝(内缝)", "a": "LINING", "b": "OUTER",
+     "anchors": [
+       {"seq": 1, "a": {"seam": "LIN-SIDE", "seq": 1}, "b": {"seam": "LIN-SIDE", "seq": 1}},
+       {"seq": 2, "a": {"seam": "LIN-SIDE", "seq": 2}, "b": {"seam": "LIN-SIDE", "seq": 2}},
+       {"seq": 3, "a": {"seam": "LIN-SIDE", "seq": 3}, "b": {"seam": "LIN-SIDE", "seq": 3}}]},
+    {"code": "LIN-HEM", "name": "里摆缝(内缝)", "a": "LINING", "b": "HEM",
+     "anchors": [{"seq": 1, "a": {"seam": "LIN-HEM", "seq": 1}, "b": {"seam": "LIN-HEM", "seq": 1}}]}
+  ],
+  "pathways": [
+    {"seam": "LIN-SIDE", "routes": [["CUFF-L"], ["HEM"]],
+     "labels": ["从袖口进入：先拆 CUFF-L", "从下摆进入：先拆 HEM"]},
+    {"seam": "LIN-HEM", "routes": [["HEM"]], "labels": ["从下摆进入：先拆 HEM"]}
+  ]
+}
+```
+
+上例中换里衬 `LINING` 必须打开其两条接缝 `LIN-SIDE`、`LIN-HEM`；而打开它们需要
+先开通路外缝。最优解选 **HEM 通路**：只拆 `HEM → LIN-HEM → LIN-SIDE` 共 **3 次**
+拆缝；走 CUFF-L 通路则还要拆 HEM（`LIN-HEM` 只认 HEM 通路），共 4 次。
+`GET /api/rework/costumes/CW-FENGPAO` 返回每个缝的 `state`、每条通路的
+`all_open/satisfied_route`、每对锚点的实时 `matched`，以及 `work_state`
+（生效工单的当前实装 / 已拆缝 / 剩余动作 / 阻塞）。
+
+### 5.3 下单、逐步回报、换单与完工
+
+```bash
+B=http://127.0.0.1:8791
+
+# 1) 缝纫师指定换件部位 + 供选择的已裁片编号（编号必须来自实物台账）
+curl -s -X POST $B/api/rework/orders -H 'Content-Type: application/json' -d '{
+  "costume_code": "CW-FENGPAO", "code": "RW-001",
+  "targets": [{"part": "LINING", "candidates": ["RW-LIN-B", "RW-LIN-C", "RW-LIN-D"]}]
+}' | python3 -m json.tool
+#   201：order(含 plan.unpick_seams/assignment/candidate_evaluation) + actions[8]
+#   422 no_rework_plan：details.blockers 逐条说明阻碍，且库中无此单
+
+# 2) 缝纫师按 seq 逐步回报（只有当前第一个 pending 动作可报；跳步 409）
+curl -s -X POST $B/api/rework/orders/1/actions/1/complete \
+  -H 'Content-Type: application/json' \
+  -d '{"reporter":"周师傅","report_id":"rw1-1","note":"拆开 HEM 下摆缝"}'
+#   返回 {"ok":true,"replayed":false,"report":{...原结果...},"order_detail":{...}}
+#   同一成功回报重送（同 report_id 或重复 POST 同一已完成步）-> replayed:true + 原结果，不再执行
+
+# 3) 施工中补报在装替换片的问题（例如装完 RW-LIN-B 后发现疵点）
+curl -s -X POST $B/api/rework/cut-pieces/RW-LIN-B/defects \
+  -H 'Content-Type: application/json' -d '{"note":"装后对光发现纬疵","reporter":"周师傅"}'
+#   -> RW-LIN-B status=defect_pending
+# 此时回报下一步复缝会被预检拒绝：
+curl -s -X POST $B/api/rework/orders/1/actions/6/complete \
+  -H 'Content-Type: application/json' -d '{"reporter":"周师傅"}'
+#   409 rework_continuation_blocked，details.blockers=[installed_piece_unavailable ...]
+#   已完成的 5 步实绩与三条 open 接缝原样保留；GET /api/rework/orders/1 可查 blockers
+
+# 4) 换单：部位集合不变，改用新备选 RW-LIN-C，从“实际状态”重排
+curl -s -X POST $B/api/rework/rounds/1/reissue \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"RW-002","targets":[{"part":"LINING","candidates":["RW-LIN-C"]}]}'
+#   旧单 RW-001 -> superseded（5/8 实绩保留，未办 3 步再报 -> 409 order_not_effective）
+#   新单 RW-002 动作：remove_piece LINING=RW-LIN-B（不可用片仍占部位，先实际取下）
+#                   -> install_piece LINING=RW-LIN-C
+#                   -> resew LIN-HEM / LIN-SIDE / HEM（unpick_count=0，缝都已开）
+#   换单请求若改动部位集合 -> 400 reissue_targets_changed；规划无解 -> 422 且旧单仍有效
+
+# 5) 继续逐步回报 RW-002 的 5 个动作；最后一步成功后后端自动做终检：
+#    全部动作 done + 所有部位有可用实物 + 无同实物双装 + 所有缝 sewn + 锚点全匹配
+#    -> order=completed、round=completed、costume=reworked
+curl -s $B/api/rework/orders/2 | python3 -m json.tool   # 查 当前实装/已拆缝/剩余动作/阻塞/完成态
+```
+
+并发与重启：
+
+* 每个回报事务 `BEGIN IMMEDIATE` 串行；同一动作的并发回报只有一个真正执行，
+  其余在锁后看到 `done` 并返回原结果（例子用 4 线程验证“1 执行 + 3 重放”）。
+* 所有状态在 SQLite；重启服务器（同一 `--db`）后 `GET /api/rework/orders/{id}`
+  仍能看到进度与剩余动作，可直接续办（例子在 RW-002 装片后重启并办完复缝）。
+* 只有**所有指定换件与复缝都实际完成、在装片均 `cut` 且纹样匹配**时，
+  `completed=true`；任何一步的终检失败都会回滚该步并给出 `rework_final_invalid`。
+
+### 5.4 换片返工 HTTP API 一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/rework/cut-pieces` | 登记实物裁片 `{code,piece_code,anchor_sigs,note?}`（裁剪实物编号台账） |
+| GET | `/api/rework/cut-pieces` | 实物台账列表（含 `installed_at` 所在戏服/部位） |
+| GET | `/api/rework/cut-pieces/{code}` | 实物详情（含判定/疵点日志与当前安装位置） |
+| POST | `/api/rework/cut-pieces/import-placement` | 从已确认裁单落点快照实物 `{code, placement_id?}` 或 `{code, instance_code?}`；带 `defect_overlap` 未判定的落点自动记 `defect_pending` |
+| POST | `/api/rework/cut-pieces/{code}/defects` | 补报疵点 → `defect_pending`（不能再作新装片） |
+| POST | `/api/rework/cut-pieces/{code}/judge` | 裁剪端判定 `{verdict:"usable"\|"unusable"}` → `cut` / `scrapped` |
+| POST | `/api/rework/costumes` | 登记已缝好戏服（部位/实物/接缝锚点/通路，全部核对）→ 201 详情 |
+| GET | `/api/rework/costumes` | 戏服列表（部位/缝/开缝计数/生效工单） |
+| GET | `/api/rework/costumes/{code-or-id}` | 戏服全图 + 每缝实时通路可达/锚点匹配 + `work_state` |
+| POST | `/api/rework/orders` | 首张返工单 `{costume_code\|costume_id, code?, targets:[{part,candidates[]}]}`；成功 201，无解 422 `no_rework_plan`+`blockers` |
+| GET | `/api/rework/orders` | 返工单列表（含 done/total 进度） |
+| GET | `/api/rework/orders/{id}` | 工单详情：`order/round_targets/actions/state/remaining_actions/blockers/progress/completed` |
+| POST | `/api/rework/orders/{id}/actions/{seq}/complete` | 逐步回报 `{report_id?,reporter?,note?}`；别名 `/steps/{seq}/complete`；重送已完成步返回 `replayed:true` 原结果 |
+| GET | `/api/rework/rounds/{id}` | 返工轮次 + 指定部位/原件 + 轮内全部工单 |
+| POST | `/api/rework/rounds/{id}/reissue` | 换单（部位集合不变、新备选清单），从实际状态重排；旧生效单置 `superseded` |
+
+错误体仍为 `{"error","message","details"}`；返工域特有错误码包括
+`pathway_cycle`、`pathway_requires_locked_seam`、`registered_pattern_mismatch`、
+`part_piece_mismatch`、`cut_piece_not_registered`、`no_rework_plan`、
+`active_rework_exists`、`order_not_effective`、`step_out_of_order`、
+`rework_continuation_blocked`、`seam_locked`、`pathway_not_open`、
+`seams_not_open_for_part`、`replacement_unavailable`、`resew_pattern_mismatch`、
+`duplicate_report_id` 等（状态码 400/404/409/422）。所有关键动作同时写入全局
+审计事件流（`rw_costume_registered`、`rw_order_published`、`rw_order_reissued`、
+`rw_step_blocked`、`rw_*_done`、`rw_order_completed` 等，见 `GET /api/events`）。
+
+### 5.5 可运行的本地例子与测试
+
+* `python3 examples/rework_walkthrough.py`（或 `bash run_rework_demo.sh`）：
+  自动拉起临时库 + 临时端口的真实服务器，75 项 HTTP 断言完整演示——
+  成环通路 400、登记纹样核对、无解不发单、**3 拆最少方案（先拆外缝 HEM 才能换
+  里衬）**、跳步拒绝、幂等重放、**装片后补报疵点→下一步被拒→保留 5 步实绩→
+  换 RW-LIN-C 换单（0 新拆缝、取下占部位的不可用 B）→4 线程并发同一装片步
+  1 执行 3 重放→重启续办→完工终检**。
+* `python3 tests/test_rework.py`：22 个进程内规则用例（含双目标联立 CSP、
+  同一实物禁选两次、跨片纹样冲突、重启持久化、并发回报、布卷格不释放、
+  裁点导入桥）。
+
+---
+
+## 6. 目录结构
 
 ```
 /workspace
 ├── costume_backend/
-│   ├── db.py        # SQLite schema、连接、IMMEDIATE 事务、JSON 辅助
+│   ├── db.py        # SQLite schema、连接、IMMEDIATE 事务、JSON 辅助（含 rw_* 返工表）
 │   ├── layout.py    # 网格变换、相位签名、候选枚举、CSP 求解、缺料诊断
-│   ├── service.py  # 全部业务工作流与事务（卷/片/单/确认/疵点/短裁/退卷/判定）
-│   └── server.py   # stdlib ThreadingHTTPServer 路由与 JSON 序列化
+│   ├── service.py   # 全部裁料业务工作流与事务（卷/片/单/确认/疵点/短裁/退卷/判定）
+│   ├── rework.py    # 换片返工：戏服登记核对、通路环/最少拆缝优化、联立选片 CSP、
+│   │                #   返工单发布、逐步回报守卫、换单、幂等/并发/终检
+│   └── server.py    # stdlib ThreadingHTTPServer 路由与 JSON 序列化（/api/rework/*）
 ├── examples/
-│   ├── walkthrough.py       # 端到端本地例子（下单→确认→疵点→缺料→续裁，50 断言）
-│   └── concurrency_check.py # HTTP 并发认领 + 疵点竞态检查
+│   ├── walkthrough.py         # 裁料端到端例子（下单→确认→疵点→缺料→续裁，50 断言）
+│   ├── rework_walkthrough.py  # 换片返工端到端 HTTP 例子（75 断言：最少拆缝/换单/并发/重启）
+│   └── concurrency_check.py   # HTTP 并发认领 + 疵点竞态检查
 ├── tests/
-│   └── test_backend.py      # 9 个规则测试（相位全锚点/朝向/区域/短裁/退卷/判废补裁/疵点标记/跨卷求解）
-├── run_demo.sh
+│   ├── test_backend.py  # 9 个裁料规则测试（相位全锚点/朝向/区域/短裁/退卷/判废补裁/...）
+│   └── test_rework.py   # 22 个换片返工规则测试（通路/最少拆缝/联立选片/换单/并发/重启...）
+├── run_demo.sh          # 一键跑裁料演示
+├── run_rework_demo.sh   # 一键跑换片返工演示
 └── README.md
 ```
 
 数据库文件默认 `data/costume.db`（WAL 模式）；也可用 `--db` 或环境变量
 `COSTUME_DB` 指定。例子与测试一律使用 `tempfile` 下的全新库。
 
-## 6. 设计取舍与边界
+## 7. 设计取舍与边界
 
 * 网格以“格”为最小单位（整数坐标），与题目“按整数网格登记”一致；矩形/格点均为
   半开区间语义。

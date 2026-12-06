@@ -153,6 +153,165 @@ CREATE TABLE IF NOT EXISTS events (
     kind        TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}'
 );
+
+-- ============================================================
+-- 换片返工：已缝成戏服的部位/接缝/通路登记 + 返工单与逐步施工
+-- ============================================================
+
+-- 实物裁片台账：一律按裁剪时生成的实物编号(code)识别，与裁片项的当前落点解耦。
+-- status: cut(已实裁可用) | defect_pending(已裁但疵点待裁剪端判定) | scrapped(已判废)
+CREATE TABLE IF NOT EXISTS rw_cut_pieces (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                TEXT NOT NULL UNIQUE,   -- 实物编号（裁剪吊牌号）
+    piece_code          TEXT NOT NULL,          -- 对应裁片模板 pieces.code
+    status              TEXT NOT NULL DEFAULT 'cut',
+    anchor_sigs_json    TEXT NOT NULL DEFAULT '{}', -- "SEAM#seq" -> [rx,ry,px,py] 实裁纹样签名
+    source_placement_id INTEGER,
+    source_roll_code    TEXT NOT NULL DEFAULT '',
+    note                TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS rw_cut_piece_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    piece_code  TEXT NOT NULL,
+    kind        TEXT NOT NULL,               -- registered|defect_reported|judged_usable|judged_unusable
+    verdict     TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    reporter    TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rw_cp_log_piece ON rw_cut_piece_log(piece_code);
+
+-- 一件实际已缝好的戏服
+CREATE TABLE IF NOT EXISTS rw_costumes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'registered', -- registered | reworking | reworked
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+-- 戏服部位：code 为戏服内部位代码；installed_code 为当前实装实物编号
+CREATE TABLE IF NOT EXISTS rw_parts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_id      INTEGER NOT NULL REFERENCES rw_costumes(id) ON DELETE CASCADE,
+    code            TEXT NOT NULL,
+    name            TEXT NOT NULL DEFAULT '',
+    piece_code      TEXT NOT NULL,            -- 该部位的裁片模板 pieces.code
+    installed_code  TEXT,                      -- 当前实装的 rw_cut_pieces.code
+    created_at      TEXT NOT NULL,
+    UNIQUE(costume_id, code)
+);
+-- 同一实物任何时刻只能装在一个部位（“实物不能同时装在两个部位”的最终兜底）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_rw_part_installed
+    ON rw_parts(installed_code) WHERE installed_code IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_rw_part_costume ON rw_parts(costume_id);
+
+-- 已缝合的接缝（每条连接两个部位）；state: sewn(已缝) | open(已拆)
+CREATE TABLE IF NOT EXISTS rw_seams (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_id  INTEGER NOT NULL REFERENCES rw_costumes(id) ON DELETE CASCADE,
+    code        TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    part_a      TEXT NOT NULL,                -- rw_parts.code
+    part_b      TEXT NOT NULL,
+    removable   INTEGER NOT NULL DEFAULT 1,   -- 本次是否允许拆开（0=本次标为不可拆）
+    state       TEXT NOT NULL DEFAULT 'sewn',
+    created_at  TEXT NOT NULL,
+    UNIQUE(costume_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_rw_seam_costume ON rw_seams(costume_id);
+
+-- 接缝两侧按穿着顺序配对的纹样锚点（seq 即穿着对接顺序）
+CREATE TABLE IF NOT EXISTS rw_anchor_pairs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    seam_id         INTEGER NOT NULL REFERENCES rw_seams(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    a_anchor_seam   TEXT NOT NULL,
+    a_anchor_seq    INTEGER NOT NULL,
+    b_anchor_seam   TEXT NOT NULL,
+    b_anchor_seq    INTEGER NOT NULL,
+    UNIQUE(seam_id, seq)
+);
+
+-- 施工通路：一条（内）缝可登记多条可替代通路；每条通路要求全部打开的外缝
+CREATE TABLE IF NOT EXISTS rw_pathways (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    seam_id     INTEGER NOT NULL REFERENCES rw_seams(id) ON DELETE CASCADE,
+    path_index  INTEGER NOT NULL,
+    label       TEXT NOT NULL DEFAULT '',
+    UNIQUE(seam_id, path_index)
+);
+
+CREATE TABLE IF NOT EXISTS rw_pathway_requires (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    pathway_id      INTEGER NOT NULL REFERENCES rw_pathways(id) ON DELETE CASCADE,
+    required_seam   TEXT NOT NULL,            -- 必须全部处于 open 的缝代码
+    UNIQUE(pathway_id, required_seam)
+);
+
+-- 返工轮次：一次换片事件，可包含多张换单（换单不改变指定换件部位集合）
+CREATE TABLE IF NOT EXISTS rw_rounds (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_id   INTEGER NOT NULL REFERENCES rw_costumes(id) ON DELETE CASCADE,
+    code         TEXT NOT NULL UNIQUE,
+    status       TEXT NOT NULL DEFAULT 'active',  -- active | completed
+    created_at   TEXT NOT NULL,
+    completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rw_round_costume ON rw_rounds(costume_id);
+
+-- 本轮指定换件部位 + 开工时该部位的原件编号（本轮已取下的原件不得再用作替换片）
+CREATE TABLE IF NOT EXISTS rw_round_targets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id      INTEGER NOT NULL REFERENCES rw_rounds(id) ON DELETE CASCADE,
+    part_code     TEXT NOT NULL,
+    original_code TEXT NOT NULL,
+    UNIQUE(round_id, part_code)
+);
+
+-- 返工单（工单）。status: effective(当前生效) | superseded(被换单取代) | completed(全部完工)
+CREATE TABLE IF NOT EXISTS rw_orders (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL UNIQUE,
+    round_id         INTEGER NOT NULL REFERENCES rw_rounds(id) ON DELETE CASCADE,
+    costume_id       INTEGER NOT NULL REFERENCES rw_costumes(id) ON DELETE CASCADE,
+    seq_in_round     INTEGER NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL DEFAULT 'effective',
+    request_json     TEXT NOT NULL DEFAULT '{}',  -- 缝纫师指定的部位与备选片清单
+    plan_summary_json TEXT NOT NULL DEFAULT '{}', -- 求解结果/选片/最少拆缝诊断
+    created_at       TEXT NOT NULL,
+    published_at     TEXT NOT NULL DEFAULT '',
+    completed_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rw_order_round ON rw_orders(round_id);
+CREATE INDEX IF NOT EXISTS idx_rw_order_costume ON rw_orders(costume_id);
+
+-- 工单动作（严格有序；逐步回报，每步成功后才能办下一步）
+-- kind: unpick_seam(拆缝) | remove_piece(取片) | install_piece(装片) | resew_seam(复缝)
+CREATE TABLE IF NOT EXISTS rw_actions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id       INTEGER NOT NULL REFERENCES rw_orders(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    kind           TEXT NOT NULL,
+    target         TEXT NOT NULL,             -- 缝代码或部位代码
+    instance_code  TEXT NOT NULL DEFAULT '',  -- 取/装涉及的实物编号
+    detail_json    TEXT NOT NULL DEFAULT '{}',
+    status         TEXT NOT NULL DEFAULT 'pending',  -- pending | done
+    report_id      TEXT NOT NULL DEFAULT '',  -- 客户端幂等回报号
+    reporter       TEXT NOT NULL DEFAULT '',
+    note           TEXT NOT NULL DEFAULT '',
+    result_json    TEXT NOT NULL DEFAULT '{}',
+    created_at     TEXT NOT NULL,
+    completed_at    TEXT,
+    UNIQUE(order_id, seq)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_rw_action_report
+    ON rw_actions(report_id) WHERE report_id <> '';
+CREATE INDEX IF NOT EXISTS idx_rw_action_order ON rw_actions(order_id, seq);
 """
 
 

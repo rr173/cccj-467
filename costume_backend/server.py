@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from db import connect, init_db  # noqa: E402
 import service as svc  # noqa: E402
+import rework as rw  # noqa: E402
 
 DB_PATH: str | None = None
 DB_LOCK = threading.Lock()  # serialises connection creation only; writes use SQLite tx
@@ -179,6 +180,61 @@ class Handler(BaseHTTPRequestHandler):
         if len(p) == 4 and p[0] == "api" and p[1] == "placements" and p[3] == "judge" and method == "POST":
             return svc.judge_placement(conn, int(p[2]), str(body.get("verdict", "")),
                                        str(body.get("note", ""))), 200
+
+        # ============================================================
+        # 换片返工 (sewn-costume rework)
+        # ============================================================
+        # 已裁实物台账
+        if p == ["api", "rework", "cut-pieces"]:
+            if method == "GET":
+                return {"cut_pieces": rw.list_cut_pieces(conn)}, 200
+            if method == "POST":
+                return rw.register_cut_piece(conn, body), 201
+        if p == ["api", "rework", "cut-pieces", "import-placement"] and method == "POST":
+            return rw.import_cut_piece_from_placement(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "rework" and p[2] == "cut-pieces":
+            code = p[3]
+            if method == "GET":
+                return rw.get_cut_piece(conn, code, with_logs=True), 200
+        if len(p) == 5 and p[0] == "api" and p[1] == "rework" and p[2] == "cut-pieces":
+            code, action = p[3], p[4]
+            if action == "defects" and method == "POST":
+                return rw.report_cut_piece_defect(conn, code, body), 201
+            if action == "judge" and method == "POST":
+                return rw.judge_cut_piece(
+                    conn, code, str(body.get("verdict", "")),
+                    str(body.get("note", "")), str(body.get("reporter", "裁剪端"))), 200
+
+        # 已缝好戏服登记 / 查询
+        if p == ["api", "rework", "costumes"]:
+            if method == "GET":
+                return {"costumes": rw.list_costumes(conn)}, 200
+            if method == "POST":
+                return rw.register_costume(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "rework" and p[2] == "costumes" and method == "GET":
+            return rw.get_costume_detail(conn, p[3]), 200
+
+        # 返工单
+        if p == ["api", "rework", "orders"]:
+            if method == "GET":
+                return {"orders": rw.list_orders(conn)}, 200
+            if method == "POST":
+                if body.get("round_id") is not None:
+                    return rw.reissue_order(conn, int(body["round_id"]), body), 201
+                return rw.create_rework_order(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "rework" and p[2] == "orders" and method == "GET":
+            return rw.get_order_detail(conn, int(p[3])), 200
+        # 逐步回报：/api/rework/orders/{id}/actions/{seq}/complete 或 .../steps/...
+        if (len(p) == 7 and p[0] == "api" and p[1] == "rework" and p[2] == "orders"
+                and p[4] in ("actions", "steps") and p[6] == "complete" and method == "POST"):
+            return rw.complete_rework_action(conn, int(p[3]), int(p[5]), body), 200
+
+        # 返工轮次 / 换单
+        if len(p) == 4 and p[0] == "api" and p[1] == "rework" and p[2] == "rounds" and method == "GET":
+            return rw.get_round_detail(conn, int(p[3])), 200
+        if (len(p) == 5 and p[0] == "api" and p[1] == "rework" and p[2] == "rounds"
+                and p[4] == "reissue" and method == "POST"):
+            return rw.reissue_order(conn, int(p[3]), body), 201
 
         raise svc.ApiError(404, "not_found", f"无此路由: {method} {self.path}")
 
