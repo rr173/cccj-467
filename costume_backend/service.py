@@ -7,6 +7,7 @@ against using one grid cell twice.
 """
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from collections import defaultdict
 from typing import Any
@@ -958,4 +959,21 @@ def db_stats(conn) -> dict[str, Any]:
         "occupancy_cells": conn.execute("SELECT COUNT(*) c FROM occupancy").fetchone()["c"],
         "blocked_cells": conn.execute("SELECT COUNT(*) c FROM blocked_cells").fetchone()["c"],
         "events": conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"],
+    }
+
+
+def _table_count(conn, name: str) -> int:
+    try:
+        return conn.execute(f"SELECT COUNT(*) c FROM {name}").fetchone()["c"]
+    except sqlite3.Error:
+        return 0
+
+
+def finance_stats(conn) -> dict[str, Any]:
+    return {
+        "fin_accounts": _table_count(conn, "fin_accounts"),
+        "fin_freights": _table_count(conn, "fin_freights"),
+        "fin_bills": _table_count(conn, "fin_bills"),
+        "fin_receipts": _table_count(conn, "fin_receipts"),
+        "fin_refunds": _table_count(conn, "fin_refunds"),
     }

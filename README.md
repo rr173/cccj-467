@@ -14,6 +14,12 @@
 重启续办；附两场共用运输、取消中途演出、上站晚到下站拒领的可复跑 HTTP 示例
 （详见第 8 节）。
 
+最上层 `/api/finance/*` 提供**承运运费分摊、账单签发、收款与原路退款**：仅实到
+车次可录可更正的总运费（非负整数分），按实际装车清单与“实到后、下次实际发运前”
+的实际领用两阶平分（字典序补余分）到主办方账号或剧团自担；按账号独立试算/签发
+差额账单且旧账与当时依据原样可查；收款按账号+车次登记且不得超过还应收，超收按
+FIFO 退回原收款凭据，回单号全局幂等；并发串行、重启可续办（详见第 9 节）。
+
 * 纯 Python 3.11 标准库（`http.server` + `sqlite3`），无第三方依赖。
 * 所有写操作在 `BEGIN IMMEDIATE` 事务中串行化；`occupancy` 表以
   `PRIMARY KEY (roll_id, x, y)`（`WITHOUT ROWID`）作为“同一格不能用两次”的
@@ -51,8 +57,18 @@ python3 examples/tour_walkthrough.py
 # 7) 巡演预约规则单元测试（19 个用例：连续行程/半开边界/优先级保兑/容量/
 #    晚到断链恢复/取消保段/质量锁承诺/重启/并发抢车与并发装车）
 python3 tests/test_tour.py
-#    或一次跑全部 50 个测试（裁料 9 + 返工 22 + 巡演 19）
+# 8) 承运运费分摊/账单/收款/原路退款规则单元测试（26 个用例：两阶平分补余/
+#    半开始领用窗口/账号与运费更正差额账/收款上限/FIFO 原路退款/重启/并发）
+python3 tests/test_finance.py
+#    或一次跑全部 76 个测试（裁料 9 + 返工 22 + 巡演 19 + 财务 26）
 python3 -m unittest discover -s tests
+```
+
+一键跑承运运费端到端演示（同车运费分给不同主办方 → 签发收款 →
+后续领用/费用更正后从原收款原路退款并查回旧账单）：
+
+```bash
+bash run_finance_demo.sh
 ```
 
 一键跑原有裁料演示：
@@ -63,7 +79,8 @@ bash run_demo.sh
 
 > 例子与并发脚本都会自己 `spawn` 一个使用全新临时数据库的服务器，跑完即停，
 > 可重复执行、互不污染。设置 `COSTUME_WALK_KEEPDB=1`（返工例子用
-> `COSTUME_RW_KEEPDB=1`）可保留演示数据库与日志。
+> `COSTUME_RW_KEEPDB=1`、巡演例子用 `COSTUME_TOUR_KEEPDB=1`、
+> 财务例子用 `COSTUME_FIN_KEEPDB=1`）可保留演示数据库与日志。
 
 健康检查：
 
@@ -494,21 +511,28 @@ curl -s $B/api/rework/orders/2 | python3 -m json.tool   # 查 当前实装/已�
 │   │                #   受理顺序字典序优先 CSP（容量按不同戏服计数）与缺口诊断
 │   ├── tour.py      # 巡演用服预约：场馆/戏服装配质量登记、时钟推进、车次登记/
 │   │                #   改接驳/装车/实到、预约受理/取消/领用、查询视图与总览
-│   └── server.py    # stdlib ThreadingHTTPServer 路由与 JSON 序列化（/api/rework/*、/api/tour/*）
+│   ├── finance.py   # 承运运费：仅实到车次录/更正运费、两阶平分补余分摊、
+│   │                #   按账号试算/差额账单、收款上限与 FIFO 原路退款、幂等/并发/重启
+│   └── server.py    # stdlib ThreadingHTTPServer 路由与 JSON 序列化（/api/rework/*、/api/tour/*、/api/finance/*）
 ├── examples/
 │   ├── walkthrough.py         # 裁料端到端例子（下单→确认→疵点→缺料→续裁，50 断言）
 │   ├── rework_walkthrough.py  # 换片返工端到端 HTTP 例子（75 断言：最少拆缝/换单/并发/重启）
 │   ├── tour_walkthrough.py   # 巡演用服端到端 HTTP 例子（82 断言：共用运输/取消保段/
 │   │                         #   晚到断链拒领与恢复/重启续办/HTTP 并发）
+│   ├── finance_walkthrough.py # 承运运费端到端 HTTP 例子（68 断言：同车分摊不同主办方/
+│   │                         #   差额账单/部分收款/FIFO 原路分次退款/重启续办）
 │   └── concurrency_check.py   # HTTP 并发认领 + 疵点竞态检查
 ├── tests/
 │   ├── test_backend.py  # 9 个裁料规则测试（相位全锚点/朝向/区域/短裁/退卷/判废补裁/...）
 │   ├── test_rework.py   # 22 个换片返工规则测试（通路/最少拆缝/联立选片/换单/并发/重启...）
-│   └── test_tour.py     # 19 个巡演规则测试（连续行程/半开边界/优先保兑/容量/晚到恢复/
-│                        #   取消保段/质量锁承诺/重启/并发抢车与并发装车）
+│   ├── test_tour.py     # 19 个巡演规则测试（连续行程/半开边界/优先保兑/容量/晚到恢复/
+│   │                    #   取消保段/质量锁承诺/重启/并发抢车与并发装车）
+│   └── test_finance.py  # 26 个运费财务规则测试（两阶补余/半开窗口/差额账/收款上限/
+│                        #   FIFO 原路退款/跨车隔离/重启/并发签发与并发收款）
 ├── run_demo.sh          # 一键跑裁料演示
 ├── run_rework_demo.sh   # 一键跑换片返工演示
 ├── run_tour_demo.sh     # 一键跑巡演用服演示
+├── run_finance_demo.sh  # 一键跑承运运费/账单/收款/退款演示
 └── README.md
 ```
 
@@ -758,3 +782,116 @@ curl -s $B/api/tour/trucks/1 | python3 -m json.tool
 * 与既有子系统一样，例子与测试一律使用 `tempfile` 全新库，可重复执行、互不污染；
   默认库仍为 `data/costume.db`（`--db` / `COSTUME_DB` 覆盖），旧库首次启动自动
   补建 `tr_*` 表。
+
+---
+
+## 9. 承运运费分摊 / 账单签发 / 收款与原路退款（`/api/finance/*`）
+
+巡演途中剧团凭**实际运衣与用服记录**向各场主办方结算运费。本模块在同一 HTTP
+后端、同一 SQLite 库上，把巡演域的事实（车次实到、实际装车、开始分钟实际领用）
+接到一条完整财务链：录/更正车次总运费 → 两阶平分分摊 → 按主办方账号独立试算与
+差额签发 → 按车次登记部分收款 → 超收后从原收款凭据 FIFO 原路分次退款。
+
+* 纯标准库；新表全部 `fin_` 前缀，`init_db` 用 `CREATE TABLE IF NOT EXISTS`
+  自动为旧库补表；与裁料/返工/巡演表互不写对方台账（只读 `tr_*` 事实表）。
+* 金额一律是**非负整数“分”**；所有写操作在 `BEGIN IMMEDIATE` 内串行，
+  配合 `busy_timeout=20s`，并发签发/收款/退款按提交顺序得到一致的先后结果；
+  全部状态在 SQLite，重启同一 `--db` 后可继续核对与办理。
+* 内置剧团自担账号 `TROUPE`（`kind=troupe`，不对外收款）；无合格场次、或场次
+  尚未登记主办方时，相应费用自动归入该账号，且剧团自担也独立出账。
+
+### 9.1 分摊规则（与题目逐条对应）
+
+1. **仅实到车次能录运费**：`tr_trucks.status='arrived'` 才接受
+   `POST /api/tour/trucks/{id}/freight`；总运费为非负整数分，可更正——更正只向
+   `fin_freights` 追加一行，当前值以最新行为准，历史全部保留。
+2. **第一阶平分（按实际装车清单）**：把车次总运费平分给 `tr_truck_loads` 中
+   每件实际装车的戏服；**空车**（无装车行）的全部运费由剧团自担。
+3. **第二阶平分（按实际领用场次）**：每件戏服的份额，再平分给满足下列**全部**
+   条件的演出（`tr_reservations`）：
+   * 该车**实到之后**（`checked_out_at >= actual_arrive_at`，计入实到分钟）；
+   * 在该件**下次实际发运之前**（`checked_out_at < 下一条 tr_truck_loads 的
+     loaded_at`；不计下一次发运分钟及之后的领用）；
+   * 在该车**到货场馆**、且是对**这件戏服**的**实际领用**（`status='checked_out'`）。
+   还没有下次发运时窗口右端为无穷，后续在该馆的实领会改变既有分摊，重新试算即可。
+4. **字典序补余分**：两阶平分都先取整商，再把余数按戏服编号、预约编号的字典序
+   依次 +1（largest-remainder），保证每车分摊合计与总运费**严格相等**。
+5. **费用归属**：每场演出按其预约**当前**登记的主办方结算账号归属；没有合格
+   场次、或场次尚未登记主办方的份额归 `TROUPE`。**预约的承诺或变动本身不产生
+   费用归属**——只有实际领用事实参与分摊。
+6. 试算可沿车次追到实际装车、实到分钟、每件份额、每场再平分及其账号
+   （`GET /api/finance/overview` 与账单 `basis_snapshot` 均含完整 trace）。
+
+### 9.2 试算与差额账单
+
+* 财务按主办方账号**独立试算**（`GET /api/finance/accounts/{code}/bills/trial`），
+  剧团自担 `TROUPE` 也单独试算；逐车次列出**目前应计 / 该账号此前累计签发 /
+  本次差额**（差额可负，即红冲），并附该账号的实收、实退、还应收。
+* 每次试算对“所据金额 + 分摊事实”做规范化哈希得到 `basis_fingerprint`；
+  `stale=true` 表示自上次签发后金额或事实已变化、须重新试算。
+* 签发 `POST .../bills/issue` 针对**本次试算**：写入一张不可变账单及其逐车次行，
+  并把完整试算快照存进 `basis_json`。**相同依据重送返回原账单**（`replayed=true`），
+  不重复入账；提交过期 `basis_fingerprint` 返回 `409 trial_basis_changed`。
+* 后来的实际领用、主办方更正、承运金额更正，都只通过**差额出下一张账单**；
+  先前已签账单及其当时分摊依据原样可查（`GET /api/finance/bills/{id|code}`）。
+
+### 9.3 收款与原路退款
+
+* 对外账号的实际收款按 **(账号, 车次)** 登记，可部分支付；每笔以财务回单号
+  `receipt_no` 为幂等键。新增收款额不得超过当时**还应收**
+  `= 该账号该车次累计已签 − (实收 − 实退)`，否则 `409 receipt_exceeds_receivable`
+  （还应收为 0 时为 `nothing_receivable`）。
+* 完全相同的回单号重送返回原回执；**同号变更内容拒绝**
+  （`409 receipt_no_conflict`）。
+* 需要退款时（已签下降导致净收 > 已签，即超收），按该车次各笔收款的**登记顺序
+  FIFO**：优先保留最早仍未退的款，跳过更早的未退凭据先退后面的会得到
+  `409 refund_fifo_violation`。每笔实退必须指定**原收款凭据**
+  `origin_receipt_no`，且：① 不超过该笔当前可退额
+  （`refund_exceeds_receipt_balance`）；② 不超过当前应退超收额
+  （`refund_exceeds_due`）；无超收待退时 `no_refund_due`。允许对同一凭据分次实退。
+* 不同车次或账号的收退**不能互相顶替**（退款继承原凭据的账号与车次）；
+  尚未签发的试算、待退余额都不算资金实绩。退款回单号 `refund_no` 同样全局幂等、
+  同号变更拒绝。
+
+### 9.4 HTTP API（基址默认 `http://127.0.0.1:8791`，JSON）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/finance/overview` | 总览：账号、各车次运费与完整分摊 trace、台账计数 |
+| GET/POST | `/api/finance/accounts` | 账号列表 / 登记主办方结算账号 `{code,name?,note?}`（重复 code 为更正名称） |
+| GET | `/api/finance/accounts/{code}` | 账号详情：累计签发/实收/实退/还应收、账单、收款、退款 |
+| GET/POST | `/api/tour/reservations/{id}/settlement-account` | 预约主办方账号登记/更正 `{account_code}`（GET 查当前与历史；不登记即剧团自担） |
+| GET/POST | `/api/tour/trucks/{id}/freight` | 车次总运费查询（含更正历史）/ 录入或更正 `{amount_cents:非负整数分}` |
+| GET | `/api/finance/accounts/{code}/bills/trial` | 按账号独立试算：逐车次应计/此前签发/差额、指纹、stale、资金实绩 |
+| POST | `/api/finance/accounts/{code}/bills/issue` | 针对本次试算签发差额账单 `{basis_fingerprint?,reporter?,note?}`；相同依据重送返回原账单 |
+| GET | `/api/finance/bills?account_code=` | 账单列表（可按账号过滤） |
+| GET | `/api/finance/bills/{id或code}` | 账单详情：逐车次行 + `basis_snapshot` 当时完整试算/分摊依据 |
+| GET/POST | `/api/finance/receipts` | 收款列表（可按账号过滤）/ 登记收款 `{receipt_no,account_code,truck_id,amount_cents}` |
+| GET | `/api/finance/receipts/{receipt_no}` | 收款凭据详情：已退/当前可退额、关联退款 |
+| GET/POST | `/api/finance/refunds` | 退款列表 / 登记原路退款 `{refund_no,origin_receipt_no,amount_cents}` |
+
+财务域错误码包括 `truck_not_arrived/bad_amount/account_not_found/account_not_external/
+troupe_account_reserved/no_freight_to_bill/trial_basis_changed/
+receipt_exceeds_receivable/nothing_receivable/receipt_no_conflict/receipt_not_found/
+no_refund_due/refund_exceeds_due/refund_exceeds_receipt_balance/refund_fifo_violation/
+refund_no_conflict`（状态码 400/404/409/422）。所有关键动作写入全局审计事件流
+（`finance_freight_recorded/finance_freight_corrected/finance_bill_issued/
+finance_receipt_registered/finance_refund_registered/finance_reservation_account_set`，
+见 `GET /api/events`）。
+
+### 9.5 可复跑示例与测试
+
+* `python3 examples/finance_walkthrough.py`（或 `bash run_finance_demo.sh`）：自动
+  拉起全新临时库 + 临时端口的真实服务器，**68 项 HTTP 断言**完整演示题目要求——
+  1. 一辆车装两件戏服、三场实领，100 分运费经两阶平分+字典序补余分给两个主办方
+     与剧团自担（25/50/25）；
+  2. 逐账号试算、签发，重送返回原账单、过期指纹拒绝；
+  3. 部分收款与还应收上限、回单号幂等/同号冲突、剧团账号不收款；
+  4. 补登记主办方与承运金额 100→120 更正通过差额出新账单，旧账单及当时依据可查；
+  5. 承运金额核减到 20 形成超收，按 FIFO 从原收款凭据原路、分次退款（含跳单被拒、
+     超凭据可退额/超应退额被拒、退尽即止），最后杀进程重启核对台账与试算一致。
+  `COSTUME_FIN_KEEPDB=1` 保留临时目录与 `server.log`。
+* `python3 tests/test_finance.py`：26 个进程内规则用例（含真实线程并发收款恰好不
+  超还应收、并发签发恰好一张账单、重启重开连接续办）。
+* 全量：`python3 -m unittest discover -s tests`（76 个测试：裁料 9 + 返工 22 +
+  巡演 19 + 财务 26）。旧库首次启动自动补建 `fin_*` 表。

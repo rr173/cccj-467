@@ -24,6 +24,7 @@ from db import connect, init_db  # noqa: E402
 import service as svc  # noqa: E402
 import rework as rw  # noqa: E402
 import tour as tour  # noqa: E402
+import finance as fin  # noqa: E402
 
 DB_PATH: str | None = None
 DB_LOCK = threading.Lock()  # serialises connection creation only; writes use SQLite tx
@@ -113,7 +114,9 @@ class Handler(BaseHTTPRequestHandler):
 
         # /api/stats
         if p == ["api", "stats"] and method == "GET":
-            return svc.db_stats(conn), 200
+            stats = svc.db_stats(conn)
+            stats.update(svc.finance_stats(conn))
+            return stats, 200
 
         # /api/events
         if p == ["api", "events"] and method == "GET":
@@ -309,6 +312,68 @@ class Handler(BaseHTTPRequestHandler):
                 return tour.checkout_reservation(conn, rid, body), 200
             if p[4] == "replan" and method == "POST":
                 return tour.replan_reservation(conn, rid), 200
+
+        # ============================================================
+        # 承运运费分摊 / 账单签发 / 收款与原路退款 (finance / billing)
+        # ============================================================
+        if p == ["api", "finance", "overview"] and method == "GET":
+            return fin.finance_overview(conn), 200
+
+        # 主办方结算账号
+        if p == ["api", "finance", "accounts"]:
+            if method == "GET":
+                return fin.list_accounts(conn), 200
+            if method == "POST":
+                return fin.register_account(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "finance" and p[2] == "accounts" \
+                and method == "GET":
+            return fin.get_account_detail(conn, p[3]), 200
+
+        # 预约的主办方结算账号登记/更正
+        if (len(p) == 5 and p[0] == "api" and p[1] == "tour" and p[2] == "reservations"
+                and p[4] == "settlement-account"):
+            rid = int(p[3])
+            if method == "GET":
+                return fin.get_reservation_account(conn, rid), 200
+            if method in ("POST", "PUT"):
+                return fin.set_reservation_account(conn, rid, body), 200
+
+        # 车次总运费录入/更正 + 查询
+        if (len(p) == 5 and p[0] == "api" and p[1] == "tour" and p[2] == "trucks"
+                and p[4] == "freight"):
+            tid = int(p[3])
+            if method == "GET":
+                return fin.get_freight_detail(conn, tid), 200
+            if method in ("POST", "PUT"):
+                return fin.set_freight(conn, tid, body), 200
+
+        # 试算 / 签发 / 账单
+        if p == ["api", "finance", "bills"] and method == "GET":
+            return fin.list_bills(conn, self._query().get("account_code")), 200
+        if (len(p) == 6 and p[0] == "api" and p[1] == "finance" and p[2] == "accounts"
+                and p[4] == "bills" and p[5] == "trial" and method == "GET"):
+            return fin.trial_account(conn, p[3]), 200
+        if (len(p) == 6 and p[0] == "api" and p[1] == "finance" and p[2] == "accounts"
+                and p[4] == "bills" and p[5] == "issue" and method == "POST"):
+            return fin.issue_bill(conn, p[3], body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "finance" and p[2] == "bills" \
+                and method == "GET":
+            return fin.get_bill(conn, p[3]), 200
+
+        # 收款 / 退款
+        if p == ["api", "finance", "receipts"]:
+            if method == "GET":
+                return fin.list_receipts(conn, self._query().get("account_code")), 200
+            if method == "POST":
+                return fin.register_receipt(conn, body), 201
+        if (len(p) == 4 and p[0] == "api" and p[1] == "finance" and p[2] == "receipts"
+                and method == "GET"):
+            return fin.get_receipt(conn, p[3]), 200
+        if p == ["api", "finance", "refunds"]:
+            if method == "GET":
+                return fin.list_refunds(conn, self._query().get("account_code")), 200
+            if method == "POST":
+                return fin.register_refund(conn, body), 201
 
         raise svc.ApiError(404, "not_found", f"无此路由: {method} {self.path}")
 

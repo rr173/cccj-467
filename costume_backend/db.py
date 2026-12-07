@@ -462,6 +462,122 @@ CREATE TABLE IF NOT EXISTS tr_reservations (
 CREATE INDEX IF NOT EXISTS idx_tr_res_venue ON tr_reservations(venue_code);
 CREATE INDEX IF NOT EXISTS idx_tr_res_status ON tr_reservations(status);
 CREATE INDEX IF NOT EXISTS idx_tr_res_promised ON tr_reservations(promised_costume);
+
+-- ============================================================
+-- 承运运费分摊 / 账单签发 / 收款与原路退款 (carrier freight billing)
+-- 金额一律是非负整数“分”；所有写操作在 BEGIN IMMEDIATE 内串行，
+-- 重启后同一库可继续核对/办理；旧账单与其当时分摊依据原样保留。
+-- ============================================================
+
+-- 主办方对外结算账号（剧团自担账号固定 code='TROUPE'，不对外收款）
+CREATE TABLE IF NOT EXISTS fin_accounts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    code         TEXT NOT NULL UNIQUE,      -- 对外结算账号编号
+    name         TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL DEFAULT 'organizer', -- organizer | troupe
+    note         TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+-- 演出预约 -> 主办方结算账号的登记/更正台账（历史全部保留；当前以最新一行为准）
+CREATE TABLE IF NOT EXISTS fin_reservation_accounts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id  INTEGER NOT NULL REFERENCES tr_reservations(id),
+    reservation_code TEXT NOT NULL,
+    account_id      INTEGER NOT NULL REFERENCES fin_accounts(id),
+    account_code    TEXT NOT NULL,
+    reporter        TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fin_ra_res ON fin_reservation_accounts(reservation_id, id);
+CREATE INDEX IF NOT EXISTS idx_fin_ra_account ON fin_reservation_accounts(account_id);
+
+-- 车次总运费（非负整数分），可更正；仅实到车次可录。更正历史全保留，
+-- 当前值以最新一行为准；每行记录当时的运费并触发新的试算/差额账单。
+CREATE TABLE IF NOT EXISTS fin_freights (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    truck_id    INTEGER NOT NULL REFERENCES tr_trucks(id),
+    truck_code  TEXT NOT NULL,
+    amount      INTEGER NOT NULL CHECK (amount >= 0),
+    reporter    TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fin_freight_truck ON fin_freights(truck_id, id);
+
+-- 账单（按账号独立签发；剧团自担单独出账）
+-- status: issued(已签，永久保留)；basis_fingerprint 为本次试算依据的内容指纹，
+-- 相同签发重送返回原账单，不重复入账。
+CREATE TABLE IF NOT EXISTS fin_bills (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    code              TEXT NOT NULL UNIQUE,
+    account_id        INTEGER NOT NULL REFERENCES fin_accounts(id),
+    account_code      TEXT NOT NULL,
+    kind              TEXT NOT NULL DEFAULT 'organizer', -- organizer | troupe
+    basis_fingerprint TEXT NOT NULL,
+    total_current_cents  INTEGER NOT NULL,  -- 本次试算该账号全部车次目前应计合计
+    total_previous_cents INTEGER NOT NULL,  -- 该账号此前累计签发合计
+    delta_cents          INTEGER NOT NULL,  -- 本次差额（可负）
+    basis_json        TEXT NOT NULL,        -- 签发时的完整试算快照（原样可查）
+    reporter          TEXT NOT NULL DEFAULT '',
+    note              TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fin_bill_account ON fin_bills(account_id, id);
+
+-- 账单逐车次行：目前应计 / 此前累计签发 / 本次差额
+CREATE TABLE IF NOT EXISTS fin_bill_lines (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_id         INTEGER NOT NULL REFERENCES fin_bills(id) ON DELETE CASCADE,
+    truck_id        INTEGER NOT NULL REFERENCES tr_trucks(id),
+    truck_code      TEXT NOT NULL,
+    current_cents   INTEGER NOT NULL,       -- 本次试算该车次归属该账号的应计
+    previous_cents  INTEGER NOT NULL,       -- 该账号该车次此前累计签发
+    delta_cents     INTEGER NOT NULL,       -- 差额（可负）
+    UNIQUE(bill_id, truck_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fin_billline_truck ON fin_bill_lines(truck_id);
+CREATE INDEX IF NOT EXISTS idx_fin_billline_account_truck
+    ON fin_bill_lines(bill_id, truck_id);
+
+-- 对外账号实际收款凭据（财务回单号全局唯一；完全相同重送返回原回执，
+-- 同号变更内容拒绝）。只允许 organizer 账号，按 (账号, 车次) 登记。
+CREATE TABLE IF NOT EXISTS fin_receipts (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no     TEXT NOT NULL UNIQUE,    -- 财务回单号
+    account_id     INTEGER NOT NULL REFERENCES fin_accounts(id),
+    account_code   TEXT NOT NULL,
+    truck_id       INTEGER NOT NULL REFERENCES tr_trucks(id),
+    truck_code     TEXT NOT NULL,
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+    reporter       TEXT NOT NULL DEFAULT '',
+    note           TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fin_receipt_account_truck
+    ON fin_receipts(account_id, truck_id, id);
+
+-- 原路退款台账：每笔实退指定原收款凭据，不能超过该笔当前可退额。
+-- refund_no 同为财务回单号，全局唯一；重送同号须内容完全一致。
+CREATE TABLE IF NOT EXISTS fin_refunds (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    refund_no      TEXT NOT NULL UNIQUE,
+    receipt_id     INTEGER NOT NULL REFERENCES fin_receipts(id),
+    receipt_no     TEXT NOT NULL,
+    account_id     INTEGER NOT NULL REFERENCES fin_accounts(id),
+    account_code   TEXT NOT NULL,
+    truck_id       INTEGER NOT NULL REFERENCES tr_trucks(id),
+    truck_code     TEXT NOT NULL,
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+    reporter       TEXT NOT NULL DEFAULT '',
+    note           TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fin_refund_receipt ON fin_refunds(receipt_id, id);
+CREATE INDEX IF NOT EXISTS idx_fin_refund_account_truck
+    ON fin_refunds(account_id, truck_id, id);
 """
 
 
