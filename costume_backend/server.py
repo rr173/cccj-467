@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from db import connect, init_db  # noqa: E402
 import service as svc  # noqa: E402
 import rework as rw  # noqa: E402
+import tour as tour  # noqa: E402
 
 DB_PATH: str | None = None
 DB_LOCK = threading.Lock()  # serialises connection creation only; writes use SQLite tx
@@ -235,6 +236,79 @@ class Handler(BaseHTTPRequestHandler):
         if (len(p) == 5 and p[0] == "api" and p[1] == "rework" and p[2] == "rounds"
                 and p[4] == "reissue" and method == "POST"):
             return rw.reissue_order(conn, int(p[3]), body), 201
+
+        # ============================================================
+        # 巡演演出用服预约 (tour costume reservation / transport)
+        # ============================================================
+        # 业务时钟 / 总览
+        if p == ["api", "tour", "clock"] and method == "GET":
+            return tour.get_clock(conn), 200
+        if p == ["api", "tour", "clock", "advance"] and method == "POST":
+            return tour.advance_clock(conn, body), 200
+        if p == ["api", "tour", "overview"] and method == "GET":
+            return tour.overview(conn), 200
+
+        # 场馆
+        if p == ["api", "tour", "venues"]:
+            if method == "GET":
+                return {"venues": tour.list_venues(conn)}, 200
+            if method == "POST":
+                return tour.register_venue(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "tour" and p[2] == "venues" \
+                and method == "GET":
+            return tour.get_venue_detail(conn, p[3]), 200
+
+        # 戏服登记 / 查询 / 质量与装配变化
+        if p == ["api", "tour", "costumes"]:
+            if method == "GET":
+                return {"costumes": tour.list_costumes(conn)}, 200
+            if method == "POST":
+                return tour.register_costume(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "tour" and p[2] == "costumes" \
+                and method == "GET":
+            return tour.get_costume_detail(conn, p[3]), 200
+        if len(p) == 5 and p[0] == "api" and p[1] == "tour" and p[2] == "items" \
+                and p[4] == "judge" and method == "POST":
+            return tour.judge_item(conn, p[3], body), 200
+        if (len(p) == 7 and p[0] == "api" and p[1] == "tour" and p[2] == "costumes"
+                and p[4] == "seams" and p[6] == "state" and method == "POST"):
+            return tour.set_seam_state(conn, p[3], p[5], body), 200
+
+        # 车次
+        if p == ["api", "tour", "trucks"]:
+            if method == "GET":
+                return {"trucks": tour.list_trucks(conn)}, 200
+            if method == "POST":
+                return tour.register_truck(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "tour" and p[2] == "trucks" \
+                and method == "GET":
+            return tour.get_truck_detail(conn, p[3]), 200
+        if len(p) == 5 and p[0] == "api" and p[1] == "tour" and p[2] == "trucks":
+            tid = int(p[3])
+            if p[4] == "reschedule" and method == "POST":
+                return tour.reschedule_truck(conn, tid, body), 200
+            if p[4] == "load" and method == "POST":
+                return tour.load_truck(conn, tid, body), 200
+            if p[4] == "arrive" and method == "POST":
+                return tour.arrive_truck(conn, tid, body), 200
+
+        # 预约
+        if p == ["api", "tour", "reservations"]:
+            if method == "GET":
+                return {"reservations": tour.list_reservations(conn)}, 200
+            if method == "POST":
+                return tour.create_reservation(conn, body), 201
+        if len(p) == 4 and p[0] == "api" and p[1] == "tour" and p[2] == "reservations" \
+                and method == "GET":
+            return tour.get_reservation_detail(conn, int(p[3])), 200
+        if len(p) == 5 and p[0] == "api" and p[1] == "tour" and p[2] == "reservations":
+            rid = int(p[3])
+            if p[4] == "cancel" and method == "POST":
+                return tour.cancel_reservation(conn, rid, body), 200
+            if p[4] == "checkout" and method == "POST":
+                return tour.checkout_reservation(conn, rid, body), 200
+            if p[4] == "replan" and method == "POST":
+                return tour.replan_reservation(conn, rid), 200
 
         raise svc.ApiError(404, "not_found", f"无此路由: {method} {self.path}")
 

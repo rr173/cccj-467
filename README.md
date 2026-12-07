@@ -8,6 +8,12 @@
 施工通路，求解拆缝最少的返工单，逐步回报施工、中途补报问题后换备选片换单，
 全程保留实绩并可重启续办（详见第 5 节）。
 
+再之上，`/api/tour/*` 提供**巡演演出用服预约与场馆间运输**：整数业务时钟推进、
+戏服按实际装配/质量/纹样核对、单程车次与容量、受理顺序优先的连续行程求解与
+承诺锁定、发车装车/实到/开始分钟领用的事实链、缺口恢复与取消保段、并发串行与
+重启续办；附两场共用运输、取消中途演出、上站晚到下站拒领的可复跑 HTTP 示例
+（详见第 8 节）。
+
 * 纯 Python 3.11 标准库（`http.server` + `sqlite3`），无第三方依赖。
 * 所有写操作在 `BEGIN IMMEDIATE` 事务中串行化；`occupancy` 表以
   `PRIMARY KEY (roll_id, x, y)`（`WITHOUT ROWID`）作为“同一格不能用两次”的
@@ -37,9 +43,15 @@ python3 tests/test_backend.py
 python3 examples/rework_walkthrough.py
 #    或一键：bash run_rework_demo.sh
 
-# 6) 换片返工规则单元测试（22 个用例：通路环/最少拆缝/联立选片/换单/
-#    并发回报/重启持久化/布卷格不释放等）；或一次跑全部 31 个测试
-python3 tests/test_rework.py
+# 6) 巡演演出用服预约端到端例子（两场共用运输 → 取消中途演出+重启续办 →
+#    上站晚到下一站拒领+缺口恢复 → 真实 HTTP 并发，82 项断言）
+python3 examples/tour_walkthrough.py
+#    或一键：bash run_tour_demo.sh
+
+# 7) 巡演预约规则单元测试（19 个用例：连续行程/半开边界/优先级保兑/容量/
+#    晚到断链恢复/取消保段/质量锁承诺/重启/并发抢车与并发装车）
+python3 tests/test_tour.py
+#    或一次跑全部 50 个测试（裁料 9 + 返工 22 + 巡演 19）
 python3 -m unittest discover -s tests
 ```
 
@@ -79,9 +91,12 @@ curl -s http://127.0.0.1:8791/api/health | python3 -m json.tool
 
 最近一次运行结果：**walkthrough 50/50 断言通过；rework_walkthrough 75/75 断言通过
 （含 4 线程并发同一装片步恰好 1 次执行 + 3 次幂等重放、服务器重启后续办）；
+tour_walkthrough 82/82 断言通过（两场共用运输一车一件聚合两预约、取消中场后保住
+末场链并重启续办、上站晚到导致下站 409 拒领并经晚到实到+替补车恢复、6 并发预约
+抢 1 容量恰好 1 成功、2 线程并发装车恰好 1 执行）；
 concurrency 全部通过
 （6 抢 1 恰好 1 成功；12 轮竞态中 9 轮“先认领后疵点→自动作废”、3 轮“先疵点后认领→409”，
-两种合法串行顺序都出现，零不变量违规）；unittest 31/31 通过（裁料 9 + 换片返工 22）。**
+两种合法串行顺序都出现，零不变量违规）；unittest 50/50 通过（裁料 9 + 换片返工 22 + 巡演 19）。**
 
 ---
 
@@ -470,21 +485,30 @@ curl -s $B/api/rework/orders/2 | python3 -m json.tool   # 查 当前实装/已�
 ```
 /workspace
 ├── costume_backend/
-│   ├── db.py        # SQLite schema、连接、IMMEDIATE 事务、JSON 辅助（含 rw_* 返工表）
+│   ├── db.py        # SQLite schema、连接、IMMEDIATE 事务、JSON 辅助（含 rw_* 返工表、tr_* 巡演表）
 │   ├── layout.py    # 网格变换、相位签名、候选枚举、CSP 求解、缺料诊断
 │   ├── service.py   # 全部裁料业务工作流与事务（卷/片/单/确认/疵点/短裁/退卷/判定）
 │   ├── rework.py    # 换片返工：戏服登记核对、通路环/最少拆缝优化、联立选片 CSP、
 │   │                #   返工单发布、逐步回报守卫、换单、幂等/并发/终检
-│   └── server.py    # stdlib ThreadingHTTPServer 路由与 JSON 序列化（/api/rework/*）
+│   ├── tour_plan.py # 巡演：业务时钟上下文、实际保管位置、连续行程枚举、
+│   │                #   受理顺序字典序优先 CSP（容量按不同戏服计数）与缺口诊断
+│   ├── tour.py      # 巡演用服预约：场馆/戏服装配质量登记、时钟推进、车次登记/
+│   │                #   改接驳/装车/实到、预约受理/取消/领用、查询视图与总览
+│   └── server.py    # stdlib ThreadingHTTPServer 路由与 JSON 序列化（/api/rework/*、/api/tour/*）
 ├── examples/
 │   ├── walkthrough.py         # 裁料端到端例子（下单→确认→疵点→缺料→续裁，50 断言）
 │   ├── rework_walkthrough.py  # 换片返工端到端 HTTP 例子（75 断言：最少拆缝/换单/并发/重启）
+│   ├── tour_walkthrough.py   # 巡演用服端到端 HTTP 例子（82 断言：共用运输/取消保段/
+│   │                         #   晚到断链拒领与恢复/重启续办/HTTP 并发）
 │   └── concurrency_check.py   # HTTP 并发认领 + 疵点竞态检查
 ├── tests/
 │   ├── test_backend.py  # 9 个裁料规则测试（相位全锚点/朝向/区域/短裁/退卷/判废补裁/...）
-│   └── test_rework.py   # 22 个换片返工规则测试（通路/最少拆缝/联立选片/换单/并发/重启...）
+│   ├── test_rework.py   # 22 个换片返工规则测试（通路/最少拆缝/联立选片/换单/并发/重启...）
+│   └── test_tour.py     # 19 个巡演规则测试（连续行程/半开边界/优先保兑/容量/晚到恢复/
+│                        #   取消保段/质量锁承诺/重启/并发抢车与并发装车）
 ├── run_demo.sh          # 一键跑裁料演示
 ├── run_rework_demo.sh   # 一键跑换片返工演示
+├── run_tour_demo.sh     # 一键跑巡演用服演示
 └── README.md
 ```
 
@@ -500,3 +524,237 @@ curl -s $B/api/rework/orders/2 | python3 -m json.tool   # 查 当前实装/已�
 * 相位相等采用“周期 + 归一化余数”四元组精确相等；若实际工艺允许同周期不同起始相位
   通过偏移对齐，求解器会自动搜索偏移；周期不同直接判为不可配套。
 * 服务仅依赖标准库，便于在无外网/无 pip 的工作室机器上直接运行。
+
+---
+
+## 8. 巡演演出用服预约（`/api/tour/*`）
+
+巡演剧组用同一件戏服连跑几个场馆时，舞监要确认某场由哪件戏服供用、库管要知道
+该装哪辆车、场馆只能在**实物确实到场且可穿**时领用。本模块在同一 HTTP 后端、
+同一 SQLite 库上新增一条完整链路：整数业务时钟 → 戏服实际装配/质量核对 →
+场馆间单程车次 → 受理顺序优先的连续行程求解与承诺锁定 → 发车装车/实到/开始分钟
+领用的现场事实办理 → 缺口展示与随事实恢复 → 取消与联动改排 → 并发串行与重启续办。
+
+* 纯标准库；新表全部 `tr_` 前缀，`init_db` 用 `CREATE TABLE IF NOT EXISTS`
+  自动为旧库补表；与裁料/返工表互不写对方台账。
+* 所有写操作在 `BEGIN IMMEDIATE` 事务内串行；`tr_truck_loads` 的
+  `UNIQUE(truck_id, costume_code)`、`tr_costume_parts.item_code` 唯一索引、
+  车次 `load_report_id` 部分唯一索引是物理兜底。
+* 时间一律是**整数业务分钟**，单行时钟表 `tr_clock` 维护；只有调度员
+  `POST /api/tour/clock/advance` 能向前推进；装车/实到/领用都取当前分钟，
+  客户端不能上报操作时间。
+
+### 8.1 角色与对象
+
+| 角色 | 动作 |
+|---|---|
+| 舞监 | 登记场馆/戏服装配，提交预约（场馆、`[start,end)` 区间、可接受戏服编号），取消未领用预约；查询承诺戏服与兑现状态 |
+| 调度员 | 推进业务分钟；登记场馆间单程车的发车分钟、预计到货分钟、可装件数；改尚未发车车次的预计接驳（`reschedule`） |
+| 库管 | 在计划发车分钟登记**实际装车**清单（可少装、不可超安排/超容量）；查询车次实际装车或待装清单 |
+| 场馆 | 只在预约开始分钟对该预约领用；实物未到/不合格则 409 并给出阻碍 |
+
+```
+tr_venues        场馆 code（V1/V2/...）
+tr_costumes      整件戏服：code = 现有的整件戏服编号（与戏服台账同一编号 namespace），
+                 home_venue = 登记的初始在馆位置
+├── tr_costume_parts  部位 code -> 实物编号 item_code + 当前质量判定 quality=ok|damaged
+└── tr_costume_seams  原有接缝 code + closed(是否合好) + anchors[{seq,sig_a,sig_b,matched}]
+                     pattern_ok = 全部锚点四元组 [周期x,周期y,相位x,相位y] 两侧相等
+tr_quality_log   质量/装配变化台账（只追加；后来的变化不抹掉已领用/已运输事实）
+tr_clock         单行 current_minute
+tr_trucks        单程车：origin→dest、depart_at、eta_at(绝对预计到货分钟)、capacity、
+                 status=scheduled|dispatched|arrived、actual_depart_at/actual_arrive_at/late
+└── tr_truck_loads 实际装车行 (truck_id, costume_code, loaded_at, report...)；一车一次、清单固定
+tr_reservations  预约：venue、[start,end)、acceptable[]、promised_costume（成功锁定后不可换）、
+                 status=active|checked_out|missed|cancelled、plan_status=feasible|gap、
+                 itinerary_json（权威安排：有序车腿快照）、blockers_json
+```
+
+### 8.2 落地的硬规则（与题目逐条对应）
+
+1. **登记即按实际装配/质量核对**：戏服只有同时满足 ①每个部位都挂着质量 `ok` 的
+   可用实物；②每条原有接缝 `closed=1`；③每条接缝全部纹样锚点 `sig_a==sig_b`
+   （四元组精确相等）时 `qualified=true`，才能被预约锁定。不合格戏服仍可登记留账
+   （如纹样反例、待判定/损坏部件），但出现在 `acceptable` 中时该候选被求解器淘汰；
+   质量判定 `POST /api/tour/items/{item}/judge` 与接缝开合
+   `POST /api/tour/costumes/{code}/seams/{seam}/state` 会触发全局重排。
+2. **半开区间与整点衔接**：用服区间 `[start,end)` 含起点不含终点；车次腿区间
+   与演出区间重叠判定为 `depart < show_end AND show_start < eta`，
+   因此**到货恰逢开始（eta==start）可领用、前一场结束整点（show_end==next_depart）
+   可发运**。
+3. **连续行程从事实接出**：行程枚举从戏服**实际保管位置**出发——初始 `home_venue`；
+   有装车事实且车 `dispatched`（未登记实到）则位置是“在途车次 T”，该车是强制前缀；
+   最近一次装车的车已 `arrived` 则在其目的馆；正在 `checked_out` 且当前分钟落在
+   `[start,end)` 则在预约场馆。之后只能接 `status=scheduled` 且
+   `depart_at >= 当前分钟`（发车窗口未关）的车，相邻腿要求
+   `next.origin == prev.dest` 且 `next.depart >= prev.eta`，末腿要求
+   `last.eta <= reservation.start`（等号允许）。可在同馆等待、可搭多班有空位的车；
+   任何腿不得与同戏服仍有效的未来/已记账演出区间重叠。
+4. **容量按不同戏服计数**：一辆车的安排集合是“所有引用该车的预约之承诺戏服去重”，
+   `len(不同戏服) <= capacity`；同一件戏服的多场预约共用同一段运输时，
+   `tr_truck_loads` 与待装清单都只有一行/一件（待装槽位聚合 `reservation_ids`）。
+5. **受理顺序优先的全局求解**（`tour_plan.solve_arrangement`）：变量按预约 id
+   （受理顺序）排列，新预约永远排最后；DFS + 容量剪枝，在所有联合行程中比较
+   **可兑现向量的字典序**（`(R1可行?, R2可行?, ...)`，True>False），向量相同再按
+   确定性的车腿编号元组任选。因此新预约只有在“不牺牲任何当前可兑现的前序预约”时
+   才成功；成功事务内把全部在办预约的新 itinerary 一次性落库（可联动改排它们
+   **尚未出发**的车次；`promised_costume` 永不改变）。无解返回 `422 no_tour_arrangement`
+   + 逐候选/逐车阻碍，**不创建预约**（原子发布）。
+6. **承诺保留与缺口恢复**：预约一旦成功即锁定 `promised_costume`，之后质量变化、
+   车次晚点/失效都**不允许擅自换戏服**；事实变化（质量判定、接缝状态、车次改排、
+   登记实到、登记新车、取消）在同一串行事务内调用 `replan_all` 重算并落库。
+   暂时接不出连续行程的在办预约 `plan_status=gap`，查询视图实时给出阻碍
+   （`costume_not_qualified` / `truck_overdue_unarrived` /
+   `leg_departure_closed` / `costume_not_present` / `no_outbound_truck` 等）；
+   新事实（晚到补登记、替补车、质量恢复）后重排即可恢复。时钟推进本身只推进时间
+   并把 `now > start` 仍未领用的预约落账为 `missed`，不重写已承诺安排；
+   预约查询的 `view.itinerary_live` 用同一持久化行程 + 最新事实派生每条腿状态，
+   保证**待装查询与现场核对使用同一事实下的同一安排**。
+7. **现场办理事实链**：
+   * 装车 `POST /trucks/{id}/load` 仅在 `current_minute == depart_at` 受理
+     （早于→`load_window_not_open`，晚于→`load_window_closed`）；清单必须是该车
+     当前安排待装集合的子集（`costume_not_in_arrangement`），且每件戏服当时确实在
+     起运馆（`costume_not_at_origin`）、`qualified`、未处于领用占用；可少装；
+     容量超限 `truck_capacity_exceeded`。成功即置 `dispatched`、写固定清单与
+     `actual_depart_at`；同 `report_id` 重放返回原结果，不同回报/并发再装得到
+     `409 truck_already_dispatched`（一车只发一次，过发车分钟不能补装）。
+   * 实到 `POST /trucks/{id}/arrive` 仅对 `dispatched` 车、且
+     `current_minute >= eta_at` 受理（提前→`arrival_before_eta`）；
+     `now > eta` 记 `late=1` 与实际到货分钟；重复登记幂等。**到货之前**戏服不在
+     目的馆，不能在目的馆领用或装往下站；已过 ETA 未实到的车在实到前不能为后续
+     场次作保证（查询/领用/装连接车都会被拦）。
+   * 领用 `POST /reservations/{id}/checkout` 只在 `current_minute == start_minute`
+     受理；必须承诺戏服当前合格且实际位置就是预约场馆（否则
+     `409 costume_not_available_for_checkout` + 结构化 `view`）。成功写
+     `status=checked_out, checked_out_at=now`，记账后占用到 `end`；早于开始
+     `show_not_started`；晚于开始（含时钟推进落账或懒标记）`reservation_missed`。
+     重复领用幂等。**后来的质量变化不抹掉已领用/已运输事实**。
+8. **取消与共享段保护**：只有未领用（`active`/`missed`）预约可取消；已
+   `checked_out` → `409 reservation_checked_out`。取消后全局重排：仍被其他在办
+   预约依赖的运输段会被保留（同一行程求解继续把它分配给剩余预约）或被替换
+   （改排尚未出发的车/选用新车）；不再被需要的段从待装清单移除，待发运力只用于
+   可兑现场次。取消幂等。
+9. **并发与重启**：每个 HTTP 请求一个连接，所有写工作流包在 `BEGIN IMMEDIATE`
+   中；并发预约按提交顺序形成受理顺序，并发装车由车次状态 + 唯一清单串行化为
+   “恰好一次执行”。所有状态在 SQLite；重启同一 `--db` 后时钟、承诺、行程、
+   已装车/已实到清单与预约状态原样可查，可从任一已发生交接继续
+   （`examples/tour_walkthrough.py` Act 2 在 T-201 装车后杀进程重启验证）。
+
+### 8.3 HTTP API（基址默认 `http://127.0.0.1:8791`，JSON）
+
+错误体沿用 `{"error","message","details"}`；巡演域特有错误码包括
+`bad_minute/bad_interval/interval_in_past/bad_acceptable`、
+`venue_not_found/venue_exists/truck_same_venue/truck_exists/bad_truck_time/
+truck_depart_in_past/truck_departure_passed/bad_capacity`、
+`costume_not_registered/costume_exists/costume_assembly_conflict/
+bad_costume_parts/bad_anchor_sig/duplicate_item/duplicate_seam/item_not_found/
+bad_verdict/seam_not_found`、
+`no_tour_arrangement`(422)、`reservation_not_found/reservation_code_exists/
+reservation_cancelled/reservation_checked_out/reservation_missed/show_not_started/
+costume_not_available_for_checkout`、
+`truck_not_found/truck_already_dispatched/truck_already_arrived/
+load_window_not_open/load_window_closed/costume_not_in_arrangement/
+costume_not_qualified/costume_not_at_origin/costume_checked_out/
+truck_capacity_exceeded/truck_not_dispatched/arrival_before_eta`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tour/clock` | 当前业务分钟 `{current_minute}` |
+| POST | `/api/tour/clock/advance` | `{minutes:正整数}` 向前推进；落账错过预约；返回 `missed` |
+| GET | `/api/tour/overview` | 总览：时钟、场馆、戏服(合格/位置)、车次(清单计数/窗口态)、预约、计数 |
+| GET/POST | `/api/tour/venues` | 场馆列表（含 home/present 戏服）/ 登记 `{code,name?}` |
+| GET | `/api/tour/venues/{code}` | 场馆详情 + 出/入站车次 + 在办预约 |
+| GET/POST | `/api/tour/costumes` | 戏服列表（含 qualified/当前位置/在办数）/ 登记装配（见 8.4）→ 201 详情 |
+| GET | `/api/tour/costumes/{code}` | 戏服全图：部位质量、接缝锚点 matched、质量日志、实际位置、关联预约 |
+| POST | `/api/tour/items/{item_code}/judge` | 质量判定 `{verdict:"usable"|"unusable",note?,reporter?}` → ok/damaged + 全局重排 |
+| POST | `/api/tour/costumes/{code}/seams/{seam_code}/state` | 接缝开合 `{closed:bool,note?,reporter?}` + 全局重排 |
+| GET/POST | `/api/tour/trucks` | 车次列表（含 `actual_loads`/`pending_loads`/窗口态）/ 登记单程车 |
+| GET | `/api/tour/trucks/{id或code}` | 车次详情：实际装车清单 + 安排待装清单（聚合预约号）+ 容量余量 |
+| POST | `/api/tour/trucks/{id}/reschedule` | 改未发车车次 `{depart_at?,eta_at?,capacity?}` → 重排 |
+| POST | `/api/tour/trucks/{id}/load` | 发车分钟登记装车 `{costumes:[编号...],report_id?,reporter?,note?}`（可少装/幂等） |
+| POST | `/api/tour/trucks/{id}/arrive` | 预计到货分钟或之后登记实到 `{reporter?,note?}`；重复幂等 |
+| GET/POST | `/api/tour/reservations` | 预约列表（含 effective_status/行程腿代码）/ 受理（见 8.4）；无解 422 且不落库 |
+| GET | `/api/tour/reservations/{id}` | **预约查询**：行字段 + `view`（实时状态、`itinerary_live` 每腿 `leg_state`、`location`、`blockers`、`ready_to_checkout`、`plan_health`）+ 承诺戏服详情 |
+| POST | `/api/tour/reservations/{id}/checkout` | 场馆开始分钟领用 `{reporter?,note?,report_id?}`；重复幂等 |
+| POST | `/api/tour/reservations/{id}/cancel` | 取消未领用预约 `{reason?}`；重复幂等；随后重排保段 |
+| POST | `/api/tour/reservations/{id}/replan` | 手动触发一次全局重排 |
+
+所有 `tour_*` 关键动作同时写入全局审计事件流（`GET /api/events`）。
+
+### 8.4 请求体示例
+
+登记一件可安排的戏服（编号沿用整件戏服编号，`home_venue` 是初始在馆位置）：
+
+```json
+POST /api/tour/costumes
+{
+  "code": "CW-KING", "name": "《国王》整件戏服", "home_venue": "V1",
+  "parts": [
+    {"code": "BODY",  "name": "衣身", "item_code": "CW-KING-BODY"},
+    {"code": "CROWN", "name": "冠冕", "item_code": "CW-KING-CROWN"}
+  ],
+  "seams": [
+    {"code": "S1", "name": "衣身-冠主缝", "part_a": "BODY", "part_b": "CROWN",
+     "closed": true,
+     "anchors": [{"seq": 1, "sig_a": [8, 8, 0, 0], "sig_b": [8, 8, 0, 0]}]}
+  ]
+}
+```
+
+受理预约（成功 201，返回体即预约详情；`itinerary` 是锁定的权威安排）：
+
+```json
+POST /api/tour/reservations
+{
+  "code": "TOUR-A2", "venue_code": "V3",
+  "start_minute": 300, "end_minute": 360,
+  "acceptable": ["CW-KING", "CW-QUEEN"]
+}
+```
+
+一条可复跑的最小 curl 流程（完整剧情与 82 项断言见
+`examples/tour_walkthrough.py`，或 `bash run_tour_demo.sh`）：
+
+```bash
+B=http://127.0.0.1:8791
+python3 costume_backend/server.py --host 127.0.0.1 --port 8791 &
+curl -s $B/api/health
+curl -s -X POST $B/api/tour/venues -H 'Content-Type: application/json' -d '{"code":"V1","name":"仓库"}'
+curl -s -X POST $B/api/tour/venues -H 'Content-Type: application/json' -d '{"code":"V2","name":"剧院"}'
+curl -s -X POST $B/api/tour/costumes -H 'Content-Type: application/json' -d @cw.json   # 见 8.4
+curl -s -X POST $B/api/tour/trucks -H 'Content-Type: application/json' \
+  -d '{"code":"T1","origin":"V1","dest":"V2","depart_at":10,"eta_at":20,"capacity":1}'
+curl -s -X POST $B/api/tour/reservations -H 'Content-Type: application/json' \
+  -d '{"code":"R1","venue_code":"V2","start_minute":30,"end_minute":40,"acceptable":["CW-KING"]}'
+curl -s -X POST $B/api/tour/clock/advance -H 'Content-Type: application/json' -d '{"minutes":10}'
+curl -s -X POST $B/api/tour/trucks/1/load -H 'Content-Type: application/json' -d '{"costumes":["CW-KING"]}'
+curl -s -X POST $B/api/tour/clock/advance -H 'Content-Type: application/json' -d '{"minutes":10}'
+curl -s -X POST $B/api/tour/trucks/1/arrive -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST $B/api/tour/clock/advance -H 'Content-Type: application/json' -d '{"minutes":10}'
+curl -s -X POST $B/api/tour/reservations/1/checkout -H 'Content-Type: application/json' -d '{"reporter":"V2"}'
+curl -s $B/api/tour/reservations/1 | python3 -m json.tool
+curl -s $B/api/tour/trucks/1 | python3 -m json.tool
+```
+
+### 8.5 可复跑示例与测试
+
+* `python3 examples/tour_walkthrough.py`（或 `bash run_tour_demo.sh`）：自动拉起
+  全新临时库 + 临时端口的真实服务器，**82 项 HTTP 断言**完整演示题目要求的三段剧情：
+  1. **两场共用运输**：A1@V2 `[200,260)` 与 A2@V3 `[300,360)` 共用 CW-KING 的
+     T-101/T-102 链；T-101 容量 1 的待装清单只有一件但聚合两个预约；200 领用 A1、
+     260（结束整点）装 T-102、300（到货=开始）实到并领用 A2；
+  2. **取消中途演出 + 重启**：MID 取消后 FIN 的 T-201/T-202 链被保住（T-202 待装
+     只剩 FIN）；T-201 装车后杀掉并重启服务器（同一库、新端口），在途清单与时钟
+     仍在，续办实到/装车/末场领用；
+  3. **上站晚到断链**：T-301 过 ETA 未实到，780 上站领用 409；840 连接车装车因
+     戏服仍在途被拒；900 下站领用 409 且查询显示 `truck_overdue_unarrived` +
+     `leg_departure_closed` + `costume_not_present` 缺口；补登 T-301 晚点实到、
+     登记替补 T-303 与新预约 Q-RECOVER 后，1000 成功领用。
+  另有 6 线程并发预约抢容量 1（恰好 1 成功 5 个 422、失败单不落库）与 2 线程并发
+  装车（恰好 1 执行 + 1 个 `truck_already_dispatched`、清单一行）。
+  `COSTUME_TOUR_KEEPDB=1` 保留临时目录与 `server.log`。
+* `python3 tests/test_tour.py`：19 个进程内规则用例（含真实线程并发与重启重开
+  连接）；`python3 -m unittest discover -s tests` 跑全部 50 个测试。
+* 与既有子系统一样，例子与测试一律使用 `tempfile` 全新库，可重复执行、互不污染；
+  默认库仍为 `data/costume.db`（`--db` / `COSTUME_DB` 覆盖），旧库首次启动自动
+  补建 `tr_*` 表。

@@ -312,6 +312,156 @@ CREATE TABLE IF NOT EXISTS rw_actions (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_rw_action_report
     ON rw_actions(report_id) WHERE report_id <> '';
 CREATE INDEX IF NOT EXISTS idx_rw_action_order ON rw_actions(order_id, seq);
+
+-- ============================================================
+-- 巡演演出用服预约 (tour costume reservation / transport)
+-- 所有业务时间都是整数“业务分钟”，由 tr_clock 单行维护；现场操作
+-- （装车/实到/领用）一律使用当前业务分钟，不接受客户端时间。
+-- ============================================================
+
+-- 巡演场馆
+CREATE TABLE IF NOT EXISTS tr_venues (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,   -- 场馆编号，如 V1
+    name        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+-- 参演戏服：以“现有的整件戏服编号”(code) 登记，home_venue 为初始在馆位置
+CREATE TABLE IF NOT EXISTS tr_costumes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    code          TEXT NOT NULL UNIQUE, -- 整件戏服编号
+    name          TEXT NOT NULL DEFAULT '',
+    home_venue    TEXT NOT NULL,        -- 初始在馆场馆 code
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+
+-- 戏服部位装配：每个部位必须挂一件实物编号；quality 是按实际装配/质量的判定
+-- quality: ok(可用且合格) | damaged(质量损坏/不可穿)
+CREATE TABLE IF NOT EXISTS tr_costume_parts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_code  TEXT NOT NULL,
+    part_code     TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    item_code     TEXT NOT NULL,        -- 部位实物编号（每件实物只属于一套戏服）
+    quality       TEXT NOT NULL DEFAULT 'ok',
+    note          TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL,
+    UNIQUE(costume_code, part_code)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tr_part_item ON tr_costume_parts(item_code);
+CREATE INDEX IF NOT EXISTS idx_tr_part_costume ON tr_costume_parts(costume_code);
+
+-- 原有接缝及纹样配套核对结果；anchors_json:
+-- [{"seq":1,"sig_a":[rx,ry,px,py],"sig_b":[...],"matched":true}]
+CREATE TABLE IF NOT EXISTS tr_costume_seams (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_code  TEXT NOT NULL,
+    seam_code     TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    part_a        TEXT NOT NULL DEFAULT '',
+    part_b        TEXT NOT NULL DEFAULT '',
+    closed        INTEGER NOT NULL DEFAULT 1,  -- 原有接缝是否均合好
+    pattern_ok    INTEGER NOT NULL DEFAULT 1,  -- 全部锚点四元组是否配套
+    anchors_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at    TEXT NOT NULL,
+    UNIQUE(costume_code, seam_code)
+);
+CREATE INDEX IF NOT EXISTS idx_tr_seam_costume ON tr_costume_seams(costume_code);
+
+-- 质量/装配变化台账（后来的变化只改当前判定，不抹掉已领用/已运输事实）
+CREATE TABLE IF NOT EXISTS tr_quality_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    costume_code  TEXT NOT NULL,
+    target_type   TEXT NOT NULL,        -- part | seam
+    target_code   TEXT NOT NULL,        -- 实物编号 或 接缝代码
+    kind          TEXT NOT NULL,        -- item_judged | seam_state | costume_note
+    verdict       TEXT NOT NULL DEFAULT '',
+    note          TEXT NOT NULL DEFAULT '',
+    reporter      TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tr_qlog_costume ON tr_quality_log(costume_code);
+
+-- 业务时钟（单行 id=1）
+CREATE TABLE IF NOT EXISTS tr_clock (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    current_minute INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO tr_clock(id, current_minute, updated_at) VALUES (1, 0, '');
+
+-- 场馆间单程车辆：一行 = 一段单程运输；capacity 为可装“件数”（每件戏服占一件）
+-- status: scheduled(已登记未发车) | dispatched(已在发车分钟登记装车,清单固定)
+--         | arrived(已登记实到)
+CREATE TABLE IF NOT EXISTS tr_trucks (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL UNIQUE,
+    origin_venue     TEXT NOT NULL,
+    dest_venue       TEXT NOT NULL,
+    depart_at        INTEGER NOT NULL,  -- 计划发车分钟
+    eta_at           INTEGER NOT NULL,  -- 预计到货分钟（绝对业务分钟）
+    capacity         INTEGER NOT NULL CHECK (capacity > 0),
+    status           TEXT NOT NULL DEFAULT 'scheduled',
+    actual_depart_at INTEGER,
+    actual_arrive_at INTEGER,
+    late             INTEGER NOT NULL DEFAULT 0,
+    note             TEXT NOT NULL DEFAULT '',
+    load_report_id   TEXT NOT NULL DEFAULT '',   -- 装车回报幂等号
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tr_truck_load_report
+    ON tr_trucks(load_report_id) WHERE load_report_id <> '';
+CREATE INDEX IF NOT EXISTS idx_tr_truck_route ON tr_trucks(origin_venue, dest_venue);
+CREATE INDEX IF NOT EXISTS idx_tr_truck_status ON tr_trucks(status);
+
+-- 实际装车清单：一车只发一次；(truck_id, costume_code) 唯一，
+-- 同一戏服被多场预约共用同一段运输时也只占一行/一件容量。
+CREATE TABLE IF NOT EXISTS tr_truck_loads (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    truck_id       INTEGER NOT NULL REFERENCES tr_trucks(id),
+    costume_code   TEXT NOT NULL,
+    reservation_id INTEGER,             -- 该件在“本次安排”中对应的主要预约
+    loaded_at      INTEGER NOT NULL,    -- 实际登记装车的业务分钟
+    reporter       TEXT NOT NULL DEFAULT '',
+    note           TEXT NOT NULL DEFAULT '',
+    UNIQUE(truck_id, costume_code)
+);
+CREATE INDEX IF NOT EXISTS idx_tr_load_truck ON tr_truck_loads(truck_id);
+CREATE INDEX IF NOT EXISTS idx_tr_load_costume ON tr_truck_loads(costume_code);
+
+-- 演出用服预约
+-- status: active(已受理,承诺已锁定或暂时缺口) | checked_out(场馆已领用)
+--         | missed(超过开始分钟未领用) | cancelled(未领用前取消)
+-- plan_status: feasible(当前存在连续行程安排) | gap(暂时无解,显示缺口)
+-- itinerary_json 为“同一事实下的同一安排”权威数据：
+--   [{"truck_id":1,"code":"T1","from":"V1","to":"V2",
+--     "depart_at":100,"eta_at":180,"leg_status":"scheduled|dispatched|arrived"}]
+CREATE TABLE IF NOT EXISTS tr_reservations (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL UNIQUE,
+    venue_code       TEXT NOT NULL,
+    start_minute     INTEGER NOT NULL,  -- 用服区间 [start, end)
+    end_minute       INTEGER NOT NULL,
+    acceptable_json  TEXT NOT NULL,     -- 可接受的整件戏服编号列表
+    promised_costume TEXT,               -- 成功时锁定；之后不可换
+    status           TEXT NOT NULL DEFAULT 'active',
+    plan_status      TEXT NOT NULL DEFAULT 'gap',
+    itinerary_json   TEXT NOT NULL DEFAULT '[]',
+    blockers_json    TEXT NOT NULL DEFAULT '[]',
+    created_at       TEXT NOT NULL,
+    cancelled_at     TEXT,
+    cancel_reason    TEXT NOT NULL DEFAULT '',
+    checked_out_at   INTEGER,
+    checkout_reporter TEXT NOT NULL DEFAULT '',
+    checkout_note    TEXT NOT NULL DEFAULT '',
+    checkout_report_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tr_res_venue ON tr_reservations(venue_code);
+CREATE INDEX IF NOT EXISTS idx_tr_res_status ON tr_reservations(status);
+CREATE INDEX IF NOT EXISTS idx_tr_res_promised ON tr_reservations(promised_costume);
 """
 
 
